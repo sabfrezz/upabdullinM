@@ -36,7 +36,8 @@ async function assertLayout(page, width, columns) {
 }
 
 async function run() {
-    const browser = await chromium.launch();
+    const channel = process.env.CLASSROOM_BROWSER_CHANNEL;
+    const browser = await chromium.launch(channel ? { channel } : {});
     try {
         await fs.mkdir(screenshotDir, { recursive: true });
         for (const [width, columns] of [[360, 1], [768, 2], [1280, 3]]) {

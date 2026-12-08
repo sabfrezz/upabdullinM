@@ -16,7 +16,7 @@ import classroom_booking_pages as booking_pages
 import classroom_bookings as bookings
 import classroom_auth as auth
 
-VERSION = "6.0.0"
+VERSION = "1.0.0"
 LOCAL_ZONE = timezone(timedelta(hours=3), "МСК")
 WORKDAY_START = time(8)
 WORKDAY_END = time(18)
@@ -592,6 +592,21 @@ class CalendarHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
 
+def serve(database, port=8000, catalog_only=False):
+    database = database.resolve()
+    if not catalog_only:
+        auth.install(database)
+    with ThreadingHTTPServer(("127.0.0.1", port), CalendarHandler) as server:
+        server.database = database
+        server.catalog_only = catalog_only
+        entry = "/classrooms/" if catalog_only else "/login/"
+        print(f"Calendar {VERSION}: http://127.0.0.1:{server.server_port}{entry}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
@@ -599,16 +614,7 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--catalog-only", action="store_true", help="Show the read-only calendar for layout checks.")
     args = parser.parse_args()
-    if not args.catalog_only:
-        auth.install(args.database)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), CalendarHandler) as server:
-        server.database = args.database.resolve()
-        server.catalog_only = args.catalog_only
-        print(f"Calendar {VERSION}: http://127.0.0.1:{server.server_port}/classrooms/", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+    serve(args.database, args.port, args.catalog_only)
 
 
 if __name__ == "__main__":
