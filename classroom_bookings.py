@@ -219,6 +219,12 @@ def change_booking(path, actor, action, booking_id, data, now):
     audit_booking_id = None
     try:
         with database(path, write=True) as connection:
+            active = connection.execute(
+                "SELECT 1 FROM login_session WHERE token_hash=? AND account_id=? AND expires>?",
+                (actor["session_id"], actor["id"], int(now.timestamp())),
+            ).fetchone()
+            if active is None:
+                raise BookingProblem(403, "Сеанс завершён. Войдите снова.")
             current = None
             if booking_id is not None:
                 current = get_booking(connection, booking_id, actor)

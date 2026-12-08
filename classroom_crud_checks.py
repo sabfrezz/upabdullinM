@@ -1,21 +1,14 @@
 """HTTP handler and SQLite checks for practice 5. All databases are temporary."""
-import base64
-import io
 import re
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
-from urllib.parse import urlencode
+from classroom_auth import csrf
+from classroom_bookings import database
+from classroom_auth_checks import exchange, fixture, open_session, session_cookie
 
-from classroom_bookings import create_fixture, database
-from classroom_web_checks import LocalTransport, TestedHandler
-
-NOW = datetime(2027, 3, 9, 12, tzinfo=timezone.utc)
-TEST_PASSWORD = "only-used-by-the-tests"
-TOKEN = "only-used-by-the-tests-csrf"
 NEW = "/bookings/new/"
 VALID = {
     "classroom_id": "1", "date": "2027-03-10", "start": "15:00", "end": "16:00",
@@ -23,32 +16,18 @@ VALID = {
 }
 
 
-def request(db, path, status, *, form=None, username="ivanov_demo", terms=()):
+def account_request(db, path, status, *, sessions, form=None, username="ivanov_demo", terms=()):
     method = "POST" if form is not None else "GET"
-    lines = [f"{method} {path} HTTP/1.1", "Host: localhost", "Connection: close"]
-    if username:
-        credentials = f"{username}:{TEST_PASSWORD}".encode()
-        lines.append("Authorization: Basic " + base64.b64encode(credentials).decode())
-    payload = b""
-    if form is not None:
-        payload = urlencode(form).encode()
-        lines.extend(("Content-Type: application/x-www-form-urlencoded", f"Content-Length: {len(payload)}"))
-    channel = LocalTransport(path, method)
-    channel.payload = ("\r\n".join(lines) + "\r\n\r\n").encode() + payload
-    server = SimpleNamespace(
-        database=db, booking_user=username or "ivanov_demo",
-        booking_credentials=f"{username or 'ivanov_demo'}:{TEST_PASSWORD}".encode(),
-        booking_csrf=TOKEN, booking_clock=lambda: NOW,
-    )
-    TestedHandler(channel, ("127.0.0.1", 0), server)
-    headers, _, body = bytes(channel.response).partition(b"\r\n\r\n")
-    actual = int(headers.split()[1])
-    html = body.decode()
+    session = sessions.get(username, "")
+    if form is not None and session:
+        form = {"csrf": csrf(session), **form}
+    actual, headers, html = exchange(
+        db, path, form=form, cookie=session_cookie(session) if session else "")
     if status is not None:
         assert actual == status, (method, path, actual, status, html)
     for term in terms:
         assert term in html, (path, term)
-    return actual, headers.decode(), html
+    return actual, headers, html
 
 
 def token_from(html):
@@ -69,18 +48,19 @@ def audit_for(db, booking_id):
 
 def test(root):
     db = root / "booking_crud.sqlite"
-    with redirect_stdout(io.StringIO()):
-        create_fixture(db)
+    passwords = fixture(db)
+    sessions = {user: open_session(db, user, password) for user, password in passwords.items()}
+    request = partial(account_request, sessions=sessions)
     baseline = rows(db)
     assert len(baseline) == 10
-    form = {**VALID, "csrf": TOKEN}
+    form = dict(VALID)
 
-    _, headers, _ = request(db, NEW, 401, username=None)
-    assert "WWW-Authenticate: Basic" in headers
+    _, headers, _ = request(db, NEW, 303, username=None)
+    assert "Location: /login/" in headers
     request(db, NEW, 403, form={**form, "csrf": "wrong"})
     request(db, "/bookings/my/", 403, username="head_demo")
     assert rows(db) == baseline
-    print("PASS auth: anonymous 401, invalid CSRF and head scope 403")
+    print("PASS auth: anonymous 303, invalid CSRF and head scope 403")
 
     request(db, NEW + "?classroom_id=1&date=2027-03-10", 200,
             terms=('value="1" selected', 'value="2027-03-10"', 'for="participants"'))
@@ -153,9 +133,9 @@ def test(root):
     _, _, cancellation = request(db, cancel, 200, terms=("Подтвердить отмену", "Оставить бронь"))
     assert rows(db) == previous
     rev = token_from(cancellation)
-    request(db, cancel, 400, form={"csrf": TOKEN, "revision": rev}, terms=("Подтвердите отмену",))
+    request(db, cancel, 400, form={"revision": rev}, terms=("Подтвердите отмену",))
     assert rows(db) == previous
-    request(db, cancel, 200, form={"csrf": TOKEN, "revision": rev, "confirm": "yes"},
+    request(db, cancel, 200, form={"revision": rev, "confirm": "yes"},
             terms=("Интервал освобождён",))
     request(db, location, 200, terms=("Отменена", "Семинар с проектором"))
     assert audit_for(db, booking_id) == ["create", "update", "reject", "reject", "cancel"]

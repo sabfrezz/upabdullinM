@@ -116,6 +116,8 @@ input, select {
 .booking-row h2 { overflow-wrap: anywhere; }
 .booking-row .booking-actions { margin-top: 0; }
 .booking-problem, .booking-success { padding: 10px 12px; margin-block: 12px; border-radius: 8px; }
+.auth-form { display: grid; gap: 14px; max-width: 440px; }
+.auth-form button { justify-self: start; }
 .booking-problem { color: #842621; background: #fce8e6; }
 .booking-success { color: #105544; background: #ddf3e9; }
 .field-error { color: #842621; font-size: .92rem; }

@@ -1,13 +1,7 @@
 """Classroom calendar and booking forms for the practice SQLite database."""
 import argparse
-import base64
-import binascii
-import getpass
-import hmac
 import logging
-import os
 import re
-import secrets
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
@@ -20,8 +14,9 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import classroom_booking_pages as booking_pages
 import classroom_bookings as bookings
+import classroom_auth as auth
 
-VERSION = "5.0.0"
+VERSION = "6.0.0"
 LOCAL_ZONE = timezone(timedelta(hours=3), "МСК")
 WORKDAY_START = time(8)
 WORKDAY_END = time(18)
@@ -141,9 +136,15 @@ def schedule(day, bookings, available):
     return slots
 
 
-def main_layout(title, body, booking_enabled=False):
+def main_layout(title, body, booking_enabled=False, logout_token=""):
     booking_link = (
         '<a class="header-link" href="/bookings/my/">Мои брони</a>' if booking_enabled else ""
+    )
+    logout = (
+        '<form method="post" action="/logout/">'
+        + booking_pages.hidden("csrf", logout_token)
+        + '<button class="button secondary" type="submit">Выйти</button></form>'
+        if logout_token else ""
     )
     return f"""<!doctype html>
 <html lang="ru">
@@ -158,7 +159,7 @@ def main_layout(title, body, booking_enabled=False):
 <header class="site-header">
   <nav class="shell header-layout" aria-label="Основная навигация">
     <a class="brand" href="/classrooms/"><span class="mark" aria-hidden="true">А</span>Аудитории</a>
-    <div class="header-actions"><a class="header-link" href="/classrooms/">Календарь</a>{booking_link}</div>
+    <div class="header-actions"><a class="header-link" href="/classrooms/">Календарь</a>{booking_link}{logout}</div>
   </nav>
 </header>
 <main id="main" class="shell" tabindex="-1">{body}</main>
@@ -217,7 +218,7 @@ def room_card(room, day, building, bookings):
 </article></li>"""
 
 
-def calendar_page(day, buildings, building, rooms, by_room, booking_enabled=False):
+def calendar_page(day, buildings, building, rooms, by_room, booking_enabled=False, logout_token=""):
     options = ['<option value="">Все корпуса</option>']
     choices = [item["building"] for item in buildings]
     if building and building not in choices:
@@ -252,10 +253,10 @@ def calendar_page(day, buildings, building, rooms, by_room, booking_enabled=Fals
 <div class="results-heading">
   <h2>Аудитории</h2><p>{day.strftime("%d.%m.%Y")}</p>
 </div>
-{results}""", booking_enabled)
+{results}""", booking_enabled, logout_token)
 
 
-def detail_page(room, day, building, bookings, booking_enabled=False):
+def detail_page(room, day, building, bookings, booking_enabled=False, logout_token=""):
     name = escape(room["code"])
     url = escape(classroom_url(day, building), quote=True)
     slots = schedule(day, bookings, room["status"] == "available")
@@ -279,7 +280,7 @@ def detail_page(room, day, building, bookings, booking_enabled=False):
   <h2 id="schedule-heading">Расписание на {day.strftime("%d.%m.%Y")}</h2>
   {interval_list(slots, day)}
   <p class="muted note">Время московское. Свободные интервалы показаны с 08:00 до 18:00.</p>
-</section>""", booking_enabled)
+</section>""", booking_enabled, logout_token)
 
 
 def message(title, description, label="", url="/classrooms/", level=1):
@@ -305,6 +306,26 @@ class CalendarHandler(BaseHTTPRequestHandler):
 
     def route(self, send_body):
         target = urlsplit(self.path)
+        self.identity = None
+        self.session = ""
+        if target.path.startswith(("/classrooms", "/bookings/")) or target.path in ("/login/", "/logout/"):
+            if not getattr(self.server, "catalog_only", False):
+                try:
+                    self.session = auth.cookie_value(self.headers.get("Cookie", ""), auth.SESSION_COOKIE)
+                    self.identity = auth.actor(self.server.database, self.session, self.session_now())
+                    if target.path in ("/login/", "/logout/"):
+                        return self.route_auth(target.path, send_body)
+                except bookings.BookingProblem as problem:
+                    return self.booking_problem(problem, send_body)
+                except ValueError:
+                    return self.booking_problem(
+                        bookings.BookingProblem(400, "Проверьте параметры запроса."), send_body)
+                except sqlite3.Error:
+                    LOG.exception("Could not read the authentication store")
+                    return self.error_page(503, "Не удалось выполнить операцию",
+                                           "Повторите попытку позже.", send_body)
+                if self.identity is None:
+                    return self.auth_redirect("/login/", send_body)
         if target.path.startswith("/bookings/"):
             self.route_booking(target, send_body)
             return
@@ -351,14 +372,16 @@ class CalendarHandler(BaseHTTPRequestHandler):
                 connection.row_factory = sqlite3.Row
                 connection.execute("BEGIN")
                 if room_id is None:
-                    day, buildings, rooms, bookings = read_rooms(connection, day, building)
-                    content = calendar_page(day, buildings, building, rooms, bookings, self.booking_enabled())
+                    day, buildings, rooms, by_room = read_rooms(connection, day, building)
+                    content = calendar_page(day, buildings, building, rooms, by_room,
+                                            self.booking_enabled(), self.logout_token())
                 else:
-                    room, day, bookings = read_room(connection, day, room_id)
+                    room, day, events = read_room(connection, day, room_id)
                     if room is None:
                         self.not_found(send_body, "Аудитория не найдена", classroom_url(day, building))
                         return
-                    content = detail_page(room, day, building, bookings, self.booking_enabled())
+                    content = detail_page(room, day, building, events,
+                                          self.booking_enabled(), self.logout_token())
         except (sqlite3.Error, ValueError, OverflowError):
             LOG.exception("Could not read the classroom calendar")
             self.error_page(HTTPStatus.SERVICE_UNAVAILABLE, "Не удалось загрузить данные",
@@ -367,32 +390,77 @@ class CalendarHandler(BaseHTTPRequestHandler):
         self.respond(HTTPStatus.OK, content.encode(), "text/html; charset=utf-8", send_body)
 
     def booking_enabled(self):
-        return bool(getattr(self.server, "booking_user", None))
+        return self.identity is not None and self.identity["role"] in ("user", "admin")
+
+    def logout_token(self):
+        return auth.csrf(self.session) if self.identity is not None else ""
 
     def booking_now(self):
         clock = getattr(self.server, "booking_clock", None)
         return clock() if clock else datetime.now(timezone.utc)
 
-    def booking_authentication(self):
-        scheme, _, encoded = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "basic":
-            return False
-        try:
-            given = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error):
-            return False
-        return hmac.compare_digest(self.server.booking_credentials, given)
+    def session_now(self):
+        return int(self.booking_now().timestamp())
+
+    def auth_redirect(self, location, send_body, cookies=()):
+        self.respond(303, b"", "text/plain; charset=utf-8", send_body,
+                     [("Location", location), *(("Set-Cookie", value) for value in cookies)])
+
+    def login_page(self, send_body, status=200, username="", error=""):
+        nonce = auth.new_token()
+        alert = f'<p class="booking-problem" role="alert">{escape(error)}</p>' if error else ""
+        notice = (
+            '<p class="booking-success" role="status">Вы вышли из приложения.</p>'
+            if auth.cookie_value(self.headers.get("Cookie", ""), auth.SESSION_COOKIE) == ""
+            and urlsplit(self.path).query == "signed-out=1" else ""
+        )
+        content = main_layout("Вход", f"""
+<h1>Вход в приложение</h1>{alert}{notice}
+<form class="panel booking-panel auth-form" method="post" action="/login/">
+  {booking_pages.hidden("csrf", nonce)}
+  <div class="field"><label for="username">Логин</label>
+    <input id="username" name="username" value="{escape(username, quote=True)}" autocomplete="username" maxlength="80" required></div>
+  <div class="field"><label for="password">Пароль</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required></div>
+  <button class="button primary" type="submit">Войти</button>
+</form>""")
+        self.respond(status, content.encode(), "text/html; charset=utf-8", send_body,
+                     [("Set-Cookie", auth.cookie(auth.LOGIN_COOKIE, nonce, auth.LOGIN_SECONDS))])
+
+    def route_auth(self, path, send_body):
+        if path == "/logout/":
+            if self.identity is None:
+                return self.auth_redirect("/login/", send_body)
+            if self.command != "POST":
+                return self.booking_response(405, (
+                    "Выход", message("Используйте кнопку «Выйти»", "Выход выполняется через форму."),
+                ), send_body, {"Allow": "POST"})
+            form = self.booking_data()
+            if not auth.matches(self.logout_token(), form.get("csrf", "")):
+                raise bookings.BookingProblem(403, "Форма устарела. Откройте её заново.")
+            auth.sign_out(self.server.database, self.session)
+            return self.auth_redirect("/login/?signed-out=1", send_body,
+                                      [auth.cookie(auth.SESSION_COOKIE, "", 0)])
+        if self.command != "POST":
+            return self.login_page(send_body)
+        form = self.booking_data()
+        nonce = auth.cookie_value(self.headers.get("Cookie", ""), auth.LOGIN_COOKIE)
+        if not auth.matches(nonce, form.get("csrf", "")):
+            return self.login_page(send_body, 403, error="Форма входа устарела. Повторите попытку.")
+        username = form.get("username", "").strip()
+        token = auth.sign_in(self.server.database, username, form.get("password", ""),
+                             self.session, self.session_now())
+        if token is None:
+            return self.login_page(send_body, 401, username[:80], "Неверный логин или пароль.")
+        return self.auth_redirect("/classrooms/", send_body, [
+            auth.cookie(auth.SESSION_COOKIE, token, auth.SESSION_SECONDS),
+            auth.cookie(auth.LOGIN_COOKIE, "", 0),
+        ])
 
     def route_booking(self, target, send_body):
-        if not self.booking_enabled():
+        if self.identity is None:
             return self.error_page(HTTPStatus.SERVICE_UNAVAILABLE, "Работа с бронями недоступна",
                                    "Сервер запущен в режиме просмотра.", send_body)
-        if not self.booking_authentication():
-            return self.booking_response(
-                HTTPStatus.UNAUTHORIZED,
-                ("Требуется вход", message("Требуется вход", "Введите данные учебной учётной записи.")),
-                send_body, {"WWW-Authenticate": 'Basic realm="Classroom Booking", charset="UTF-8"'},
-            )
         matched = BOOKING_PATH.fullmatch(target.path)
         booking_id = bookings.positive_integer(matched[1]) if matched else None
         mode = (matched[2] or "detail") if booking_id else {
@@ -409,9 +477,7 @@ class CalendarHandler(BaseHTTPRequestHandler):
         now = self.booking_now()
         try:
             with bookings.database(self.server.database) as connection:
-                actor = bookings.account(connection, self.server.booking_user)
-                if actor is None:
-                    raise bookings.forbidden()
+                actor = self.identity
                 bookings.valid_actor(actor)
                 row = bookings.get_booking(connection, booking_id, actor) if booking_id else None
                 if mode == "list":
@@ -421,7 +487,7 @@ class CalendarHandler(BaseHTTPRequestHandler):
                     return self.booking_response(HTTPStatus.OK, booking_pages.booking_detail_page(
                         row, now), send_body)
                 rooms = bookings.room_choices(connection) if mode in ("create", "edit") else ()
-            token = self.server.booking_csrf
+            token = self.logout_token()
             if self.command == "POST":
                 return self.submit_booking(actor, mode, row, rooms, token, now, send_body)
             if row is not None:
@@ -465,7 +531,7 @@ class CalendarHandler(BaseHTTPRequestHandler):
 
     def submit_booking(self, actor, mode, row, rooms, token, now, send_body):
         submitted = self.booking_data()
-        if not hmac.compare_digest(token.encode(), submitted.get("csrf", "").encode()):
+        if not auth.matches(token, submitted.get("csrf", "")):
             raise bookings.BookingProblem(403, "Форма устарела. Откройте её заново.")
         values = {name: submitted.get(name, "") for name in bookings.FORM_FIELDS}
         values.update(revision=submitted.get("revision", ""), confirm=submitted.get("confirm", ""))
@@ -501,7 +567,7 @@ class CalendarHandler(BaseHTTPRequestHandler):
 
     def booking_response(self, status, page, send_body, extra_headers=None):
         title, body = page
-        payload = main_layout(title, body, True).encode()
+        payload = main_layout(title, body, self.booking_enabled(), self.logout_token()).encode()
         self.respond(status, payload, "text/html; charset=utf-8", send_body, extra_headers)
 
     def not_found(self, send_body, title, back="/classrooms/"):
@@ -518,7 +584,8 @@ class CalendarHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
-            for name, value in extra_headers.items():
+            fields = extra_headers.items() if isinstance(extra_headers, dict) else extra_headers
+            for name, value in fields:
                 self.send_header(name, value)
         self.end_headers()
         if send_body:
@@ -530,18 +597,13 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--demo-user", help="Enable booking routes for this local practice account.")
+    parser.add_argument("--catalog-only", action="store_true", help="Show the read-only calendar for layout checks.")
     args = parser.parse_args()
-    password = ""
-    if args.demo_user:
-        password = os.environ.get("CLASSROOM_DEMO_PASSWORD") or getpass.getpass("Пароль учебного входа: ")
-        if not password or ":" in args.demo_user:
-            parser.error("Provide a non-empty password and a valid demo username.")
+    if not args.catalog_only:
+        auth.install(args.database)
     with ThreadingHTTPServer(("127.0.0.1", args.port), CalendarHandler) as server:
         server.database = args.database.resolve()
-        server.booking_user = args.demo_user
-        server.booking_credentials = f"{args.demo_user}:{password}".encode()
-        server.booking_csrf = secrets.token_urlsafe(32)
+        server.catalog_only = args.catalog_only
         print(f"Calendar {VERSION}: http://127.0.0.1:{server.server_port}/classrooms/", flush=True)
         try:
             server.serve_forever()

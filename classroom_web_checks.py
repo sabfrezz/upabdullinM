@@ -35,7 +35,7 @@ class TestedHandler(CalendarHandler):
 
 def request(database, path, method="GET"):
     channel = LocalTransport(path, method)
-    TestedHandler(channel, ("127.0.0.1", 0), SimpleNamespace(database=database.resolve()))
+    TestedHandler(channel, ("127.0.0.1", 0), SimpleNamespace(database=database.resolve(), catalog_only=True))
     headers, _, body = bytes(channel.response).partition(b"\r\n\r\n")
     return int(headers.split()[1]), headers.decode(), body.decode()
 
